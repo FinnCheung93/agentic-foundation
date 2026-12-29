@@ -5,14 +5,17 @@ from __future__ import annotations
 
 import argparse
 import datetime as dt
-import shutil
+import os
+import re
+import stat
 import sys
-from uuid import uuid4
+from contextlib import contextmanager
 from pathlib import Path
-from zoneinfo import ZoneInfo
+from tempfile import TemporaryDirectory, mkdtemp
+from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 
-FOUNDATION_VERSION = "2.1.4"
+FOUNDATION_VERSION = "2.2.0"
 
 FILES = [
     ("AGENTS.md", "AGENTS.md"),
@@ -23,7 +26,7 @@ FILES = [
     ("docs/foundation/LOG.md", "docs/foundation/LOG.md"),
 ]
 
-CONFLICT_PATHS = ["AGENTS.md", "README.md", "docs/README.md", "docs/foundation", ".foundation"]
+LEGACY_PATHS = ("docs/README.md", ".foundation")
 
 
 def parse_args() -> argparse.Namespace:
@@ -45,27 +48,31 @@ def template_dir() -> Path:
     return Path(__file__).resolve().parents[1] / "assets" / "templates"
 
 
+def entry(path: Path) -> os.stat_result | None:
+    try:
+        return path.lstat()
+    except FileNotFoundError:
+        return None
+
+
+def plain_directory(info: os.stat_result) -> bool:
+    # Windows junctions can look like directories even to lstat().
+    return stat.S_ISDIR(info.st_mode) and not (
+        getattr(info, "st_file_attributes", 0) & stat.FILE_ATTRIBUTE_REPARSE_POINT
+    )
+
+
 def detect_conflicts(target: Path) -> list[Path]:
-    conflicts: list[Path] = []
-    docs_path = target / "docs"
-    if docs_path.exists() and not docs_path.is_dir():
-        conflicts.append(docs_path)
-    for rel in CONFLICT_PATHS:
-        path = target / rel
-        if path.exists() and path not in conflicts:
-            conflicts.append(path)
-    for _, output_rel in FILES:
-        path = target / output_rel
-        if path.exists() and path not in conflicts:
-            conflicts.append(path)
-    return conflicts
+    docs = target / "docs"
+    info = entry(docs)
+    if info is not None and not plain_directory(info):
+        return [docs]
+    paths = ("AGENTS.md", "README.md", *LEGACY_PATHS, "docs/foundation")
+    return [target / rel for rel in paths if entry(target / rel) is not None]
 
 
 def render(template: str, values: dict[str, str]) -> str:
-    result = template
-    for key, value in values.items():
-        result = result.replace("{{" + key + "}}", value)
-    return result
+    return re.sub(r"\{\{(\w+)\}\}", lambda m: values.get(m[1], m[0]), template)
 
 
 def load_outputs(values: dict[str, str]) -> list[tuple[Path, str]]:
@@ -84,6 +91,166 @@ def print_plan(target: Path, create_target: bool) -> None:
         print(f"- create directory: {target}")
     for _, output_rel in FILES:
         print(f"- create: {output_rel}")
+
+
+def stage_outputs(
+    stage: Path, outputs: list[tuple[Path, str]]
+) -> dict[Path, tuple[os.stat_result, bytes]]:
+    staged = {}
+    for relative, content in outputs:
+        path = stage / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        data = content.encode("utf-8")
+        path.write_bytes(data)
+        staged[relative] = (path.lstat(), data)
+    return staged
+
+
+def publish(source: Path, destination: Path) -> None:
+    # Windows rename refuses existing names; POSIX rename would replace them.
+    if os.name == "nt":
+        os.rename(source, destination)
+    else:
+        os.link(source, destination, follow_symlinks=False)
+
+
+def verify_file(path: Path, original: os.stat_result, data: bytes) -> None:
+    current = path.lstat()
+    if not os.path.samestat(original, current) or original.st_mode != current.st_mode:
+        raise OSError(f"File replaced: {path}")
+    if current.st_size != len(data) or path.read_bytes() != data:
+        raise OSError(f"Content changed: {path}")
+    # A writer may have edited or replaced the file during the read.
+    final = path.lstat()
+    if (not os.path.samestat(original, final) or final.st_size != len(data)
+            or final.st_mtime_ns != original.st_mtime_ns or final.st_mode != original.st_mode):
+        raise OSError(f"File changed: {path}")
+
+
+@contextmanager
+def deny_writers(path: Path):
+    if os.name == "nt":
+        import _winapi
+
+        # Share reads and renames, but refuse concurrent writers, including
+        # open handles that would keep writing after a rename.
+        share_read_delete = 0x1 | 0x4
+        handle = _winapi.CreateFile(str(path), _winapi.GENERIC_READ, share_read_delete,
+                                    0, _winapi.OPEN_EXISTING, 0, 0)
+        try:
+            yield
+        finally:
+            _winapi.CloseHandle(handle)
+    else:
+        import fcntl
+
+        with path.open("rb") as stream:
+            fcntl.flock(stream, fcntl.LOCK_EX | fcntl.LOCK_NB)
+            yield
+
+
+def remove_created(path: Path, original: os.stat_result, data: bytes | None) -> None:
+    current = entry(path)
+    if current is None:
+        return
+    if not os.path.samestat(original, current):
+        raise OSError("identity changed")
+    if data is None:
+        path.rmdir()
+        return
+    verify_file(path, original, data)
+    # Never unlink the public name after checking it. An editor may have just
+    # swapped in a different file. Isolate first and keep any disputed bytes.
+    folder = Path(mkdtemp(dir=path.parent, prefix=".foundation-recover-"))
+    held = folder / path.name
+    try:
+        path.rename(held)
+        try:
+            with deny_writers(held):
+                verify_file(held, original, data)
+                held.unlink()
+        except OSError:
+            publish(held, path)
+            if os.name != "nt":
+                held.unlink()
+            raise OSError("concurrent change restored")
+    finally:
+        # A failed restore leaves the editor's file here for manual recovery.
+        try:
+            folder.rmdir()
+        except OSError as exc:
+            raise OSError(f"Check recovered content at {held}") from exc
+
+
+def write_outputs(target: Path, create_target: bool, outputs: list[tuple[Path, str]]) -> bool:
+    directories: dict[Path, os.stat_result] = {}
+    created: dict[Path, tuple[os.stat_result, bytes | None]] = {}
+
+    def check_directories(child: Path | None = None) -> None:
+        for path, original in directories.items():
+            if child is not None and path not in child.parents:
+                continue
+            current = path.lstat()
+            if not plain_directory(current) or not os.path.samestat(original, current):
+                raise OSError(f"Directory changed: {path}")
+
+    def directory(path: Path, create: bool) -> None:
+        check_directories(path)
+        if create:
+            path.mkdir()
+        info = path.lstat()
+        if not plain_directory(info):
+            raise OSError(f"Not a plain directory: {path}")
+        directories[path] = info
+        if create:
+            created[path] = (info, None)
+
+    def check_entrances() -> None:
+        check_directories()
+        for rel in LEGACY_PATHS:
+            if entry(target / rel) is not None:
+                raise FileExistsError(f"Conflicting entrance: {target / rel}")
+
+    try:
+        if create_target:
+            missing = []
+            for parent in target.parents:
+                if entry(parent) is not None:
+                    break
+                missing.append(parent)
+            for parent in reversed(missing):
+                directory(parent, True)
+        directory(target, create_target)
+        with TemporaryDirectory(dir=target, prefix=".agentic-foundation-init-") as temp:
+            stage = Path(temp)
+            staged = stage_outputs(stage, outputs)
+            docs = target / "docs"
+            directory(docs, entry(docs) is None)
+            check_entrances()
+            directory(docs / "foundation", True)
+
+            for relative, snapshot in staged.items():
+                destination = target / relative
+                check_entrances()
+                publish(stage / relative, destination)
+                created[destination] = snapshot
+        check_entrances()
+        for relative, (original, data) in staged.items():
+            verify_file(target / relative, original, data)
+    except OSError as exc:
+        report = ["FOUNDATION_INIT_WRITE_FAILED", f"- {exc}"]
+        for path, (original, data) in reversed(created.items()):
+            try:
+                check_directories(path)
+                remove_created(path, original, data)
+            except OSError as error:
+                report.append(f"- Retained or unverified: {path} ({error})")
+        try:
+            print(*report, sep="\n", flush=True)
+        except (OSError, ValueError):
+            print(*report, sep="\n", file=sys.stderr)
+        return False
+    return True
 
 
 def main() -> int:
@@ -108,7 +275,12 @@ def main() -> int:
         print(f"- {target}")
         return 4
 
-    conflicts = [] if target_missing else detect_conflicts(target)
+    try:
+        conflicts = [] if target_missing else detect_conflicts(target)
+    except OSError as exc:
+        print("FOUNDATION_INIT_WRITE_FAILED")
+        print(f"- {exc}")
+        return 5
     if conflicts:
         print("FOUNDATION_INIT_CONFLICT")
         print("The target directory already contains foundation or entrance files. No files were written.")
@@ -116,8 +288,13 @@ def main() -> int:
             print(f"- {path}")
         return 2
 
-    name = args.project_name or target.name
-    now = dt.datetime.now(ZoneInfo("Asia/Shanghai"))
+    name = args.project_name if args.project_name is not None else target.name
+    try:
+        zone = ZoneInfo("Asia/Shanghai")
+    except ZoneInfoNotFoundError:
+        # A plain Windows Python installation may not include the IANA database.
+        zone = dt.timezone(dt.timedelta(hours=8), "CST")
+    now = dt.datetime.now(zone)
     values = {
         "PROJECT_NAME": name,
         "FOUNDATION_VERSION": FOUNDATION_VERSION,
@@ -133,30 +310,8 @@ def main() -> int:
         print_plan(target, target_missing)
         return 0
 
-    if target_missing:
-        target.mkdir(parents=True, exist_ok=True)
-
-    stage = target / f".agentic-foundation-init-{uuid4().hex}"
-    committed: list[Path] = []
-    try:
-        for output_rel, content in outputs:
-            staged_path = stage / output_rel
-            staged_path.parent.mkdir(parents=True, exist_ok=True)
-            staged_path.write_text(content, encoding="utf-8", newline="\n")
-        for output_rel, _ in outputs:
-            destination = target / output_rel
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            (stage / output_rel).replace(destination)
-            committed.append(destination)
-    except OSError as exc:
-        for path in reversed(committed):
-            path.unlink(missing_ok=True)
-        print("FOUNDATION_INIT_WRITE_FAILED")
-        print("Initialization was rolled back. No foundation files were retained.")
-        print(f"- {exc}")
+    if not write_outputs(target, target_missing, outputs):
         return 5
-    finally:
-        shutil.rmtree(stage, ignore_errors=True)
 
     print("FOUNDATION_INIT_OK")
     print(f"Project: {name}")

@@ -20,9 +20,16 @@ still matter, effective authorization and constraints, and ongoing parallel work
 can retain detailed chronology. Current conclusions need enough evidence and scope to recheck
 when their basis changes.
 
-When a meaningful failure has escaped an existing defense, retain the smallest useful chain:
-what failed, the cause or current hypothesis, the repair, the proportionate prevention or
-recheck, and where the evidence lives. Do not turn ordinary friction into a permanent process.
+When records disagree, compare their scope, supporting evidence and applicable decisions.
+Resolve what the evidence supports, correct misleading active sources within scope and
+leave history intact. Surface material uncertainty before relying on it. Reconcile concurrent
+updates against the latest shared text, preserving unrelated work.
+
+For recurring mistakes, distinguish the observed failure from a suspected cause. For successes,
+identify what made the result repeatable and under which conditions. Prefer a repair where the
+next worker will benefit. Keep an effective rule, reusable method or verification in its natural
+home, then check whether it helps next time. Retire a failed approach without losing its history.
+No lasting change is required for a one-off event.
 
 ## File Maintenance
 

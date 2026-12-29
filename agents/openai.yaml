@@ -1,3 +1,4 @@
-display_name: Agentic Foundation
-short_description: 初始化或演进 agent 长期协作的项目地基
-default_prompt: 使用 $agentic-foundation 为项目初始化或增量演进 AGENTS.md、README.md 和 docs/foundation；保留项目特有内容，先预览再写入。
+interface:
+  display_name: "Agentic Foundation"
+  short_description: "建立或同步长期协作的项目地基，保留项目约定、进度与决策依据"
+  default_prompt: "使用 $agentic-foundation 检查当前项目，先预览再初始化或增量同步地基，保留已有约定和资料。"

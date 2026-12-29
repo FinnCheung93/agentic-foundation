@@ -7,7 +7,7 @@ parallel one.
 ## Decision Records
 
 Suggest a Decision Record when a confirmed choice is hard to reverse or future work would
-naturally ask why another viable option was not chosen. For a new project, first use creates:
+naturally ask why another viable option was not chosen. Without an existing register, use:
 
 ```text
 docs/decisions/
@@ -22,7 +22,8 @@ location unless a confirmed migration changes it.
 
 ## Archive
 
-At the first real archive event, create `docs/archive/README.md`. The index records path,
+Reuse an existing archive index. Otherwise, when authorized, create `docs/archive/README.md`
+at the first real archive event. The index records path,
 status, reason, replacement or no-replacement, archive time, and a brief reading cue. Valid
 statuses are `deprecated`, `superseded`, `archived`, and `deleted-reference`. Preserve historical
 content and keep its location traceable. Once enabled, routine archive upkeep follows
@@ -31,8 +32,10 @@ content and keep its location traceable. Once enabled, routine archive upkeep fo
 ## Subagent Workflow
 
 Use real subagents when independent perspective or parallel work materially improves the
-result. A reviewer should receive raw materials and an acceptance boundary, then look for
-counter-evidence rather than repeat the expected conclusion. One-off collaboration can remain
+result. Give workers the active project constraints and distinct scopes. Choose who merges
+shared records and check the latest content before merging. Reviewers receive primary evidence
+and acceptance criteria without a proposed verdict. Resolve disagreement against that evidence
+or surface the unresolved decision. One-off collaboration can remain
 in the reply. Create a durable review artifact only when the user confirms that traceability or
 reuse is worthwhile.
 
